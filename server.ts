@@ -45,6 +45,7 @@ db.exec(`
     binance_id TEXT NOT NULL,
     binance_note TEXT NOT NULL,
     seller_pin_hash TEXT,
+    ntfy_topic TEXT DEFAULT '',
     updated_at TEXT NOT NULL
   );
 
@@ -80,8 +81,8 @@ db.prepare(
     id, store_name, rate_per_1k, currency_symbol, php_per_usd,
     available_stock, min_order, max_order, contact_handle,
     gcash_number, gcash_name, binance_id, binance_note,
-    seller_pin_hash, updated_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    seller_pin_hash, ntfy_topic, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 ).run(
   'main',
   'RobuxPlus',
@@ -97,6 +98,7 @@ db.prepare(
   '0x0000000000000000000000000000000000000000',
   'BNB or USDT (BEP20 / BSC Network Only)',
   null,
+  '',
   new Date().toISOString()
 );
 
@@ -376,6 +378,126 @@ app.get('/api/store', (_req, res) => {
   res.json(toPublicStore(row));
 });
 
+// Roblox Avatar & Username lookup proxy endpoint
+// Supports lookup by exact username or display name
+app.get('/api/roblox/user/:query', async (req, res) => {
+  const rawQuery = String(req.params.query || '').trim();
+  if (!rawQuery || rawQuery.length > 30) {
+    res.status(400).json({ error: 'Invalid username query.' });
+    return;
+  }
+
+  try {
+    interface RobloxUserRecord {
+      id: number;
+      username: string;
+      displayName: string;
+      hasVerifiedBadge: boolean;
+      avatarUrl?: string;
+    }
+
+    const records: RobloxUserRecord[] = [];
+    const seenIds = new Set<number>();
+
+    // 1. Search Roblox users by keyword (searches both username & display name)
+    const searchRes = await fetch(
+      `https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(rawQuery)}&limit=10`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+
+    if (searchRes.ok) {
+      const searchData = (await searchRes.json()) as {
+        data?: Array<{ id: number; name: string; displayName: string; hasVerifiedBadge?: boolean }>;
+      };
+      for (const item of searchData.data || []) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          records.push({
+            id: item.id,
+            username: item.name,
+            displayName: item.displayName,
+            hasVerifiedBadge: Boolean(item.hasVerifiedBadge),
+          });
+        }
+      }
+    }
+
+    // 2. Also check exact username lookup endpoint to guarantee exact matches are found
+    if (!records.some((r) => r.username.toLowerCase() === rawQuery.toLowerCase())) {
+      try {
+        const usernameRes = await fetch('https://users.roblox.com/v1/usernames/users', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ usernames: [rawQuery] }),
+          signal: AbortSignal.timeout(3000),
+        });
+        if (usernameRes.ok) {
+          const usernameData = (await usernameRes.json()) as {
+            data?: Array<{ id: number; name: string; displayName: string; hasVerifiedBadge?: boolean }>;
+          };
+          for (const item of usernameData.data || []) {
+            if (!seenIds.has(item.id)) {
+              seenIds.add(item.id);
+              records.unshift({
+                id: item.id,
+                username: item.name,
+                displayName: item.displayName,
+                hasVerifiedBadge: Boolean(item.hasVerifiedBadge),
+              });
+            }
+          }
+        }
+      } catch {
+        // ignore username fallback error
+      }
+    }
+
+    if (records.length === 0) {
+      res.status(404).json({ error: `No Roblox player found matching "${rawQuery}".` });
+      return;
+    }
+
+    // 3. Batch fetch 3D Avatar headshot thumbnails for all matching players
+    const userIds = records.map((r) => r.id).slice(0, 10);
+    try {
+      const thumbRes = await fetch(
+        `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${userIds.join(',')}&size=150x150&format=Png&isCircular=false`,
+        { signal: AbortSignal.timeout(4000) }
+      );
+      if (thumbRes.ok) {
+        const thumbData = (await thumbRes.json()) as {
+          data?: Array<{ targetId: number; imageUrl?: string; state?: string }>;
+        };
+        const thumbMap = new Map<number, string>();
+        for (const t of thumbData.data || []) {
+          if (t.imageUrl) {
+            thumbMap.set(t.targetId, t.imageUrl);
+          }
+        }
+        for (const rec of records) {
+          rec.avatarUrl = thumbMap.get(rec.id) || '';
+        }
+      }
+    } catch {
+      // avatars optional fallback
+    }
+
+    // Identify exact username match
+    const exactMatch =
+      records.find((r) => r.username.toLowerCase() === rawQuery.toLowerCase()) ||
+      (records.length === 1 ? records[0] : null);
+
+    res.json({
+      query: rawQuery,
+      exactMatch,
+      matches: records.slice(0, 10),
+    });
+  } catch (err) {
+    console.error('Roblox user lookup error:', err);
+    res.status(502).json({ error: 'Could not fetch Roblox user data from Roblox API.' });
+  }
+});
+
 app.get('/api/seller/auth/status', (req, res) => {
   const row = getStoreRow();
   const token = extractBearerToken(req);
@@ -461,51 +583,87 @@ app.post('/api/seller/auth/login', (req, res) => {
   res.json({ token });
 });
 
+// Auto-cancel Pending orders older than 15 minutes.
+// NOTE: Since stock is only deducted upon seller marking "Delivered",
+// cancelling an unpaid Pending order does NOT alter available stock!
+function cleanupExpiredOrders() {
+  try {
+    const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const expired = db
+      .prepare("SELECT id FROM orders WHERE status = 'Pending' AND created_at < ?")
+      .all(cutoff) as Array<{ id: string }>;
+
+    if (expired.length === 0) return;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const ord of expired) {
+        db.prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ?").run(ord.id);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      console.error('Cleanup expired orders tx error:', err);
+    }
+  } catch (err) {
+    console.error('Cleanup expired orders error:', err);
+  }
+}
+
+setInterval(cleanupExpiredOrders, 60000);
+
+// Buyer submits new order
+// CRITICAL RULE: Stock is NOT deducted when placing order. Stock is deducted ONLY after seller marks Delivered!
 app.post('/api/orders', (req, res) => {
+  cleanupExpiredOrders();
+
   const robloxUsername =
     typeof req.body?.robloxUsername === 'string' ? req.body.robloxUsername.trim() : '';
-  const note =
-    typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 160) : '';
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
   const desiredRobux = Number(req.body?.desiredRobux);
   const paymentMethod = req.body?.paymentMethod === 'Binance' ? 'Binance' : 'GCash';
   const buyerCurrency = req.body?.buyerCurrency === 'USD' ? 'USD' : 'PHP';
 
   if (robloxUsername.length < 3 || robloxUsername.length > 30) {
-    res.status(400).json({ error: 'Enter your valid Roblox username (3–30 characters).' });
+    res.status(400).json({ error: 'Roblox username must be 3–30 characters.' });
     return;
   }
-  if (!Number.isInteger(desiredRobux) || desiredRobux < 1 || desiredRobux > 100000) {
-    res.status(400).json({ error: 'Enter a valid Robux amount (1–100,000 R$).' });
+  if (!Number.isFinite(desiredRobux) || desiredRobux <= 0) {
+    res.status(400).json({ error: 'Enter a valid Robux amount.' });
     return;
   }
-
-  const orderId = `RP-${Math.floor(1000 + Math.random() * 9000)}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
-  const createdAt = new Date().toISOString();
 
   db.exec('BEGIN IMMEDIATE');
   try {
     const store = getStoreRow();
     const liveStock = Number(store.available_stock);
     const minOrder = Number(store.min_order);
+    const maxOrder = Number(store.max_order);
 
-    if (liveStock < minOrder) {
-      db.exec('ROLLBACK');
-      res.status(400).json({ error: 'Store is currently out of stock. Check back soon.' });
-      return;
-    }
     if (desiredRobux < minOrder) {
       db.exec('ROLLBACK');
       res.status(400).json({ error: `Minimum order is ${minOrder.toLocaleString('en-US')} R$.` });
       return;
     }
+    if (desiredRobux > maxOrder) {
+      db.exec('ROLLBACK');
+      res.status(400).json({ error: `Maximum order is ${maxOrder.toLocaleString('en-US')} R$.` });
+      return;
+    }
     if (desiredRobux > liveStock) {
       db.exec('ROLLBACK');
       res.status(400).json({
-        error: `Not enough stock left (only ${liveStock.toLocaleString('en-US')} R$ remaining).`,
-        availableStock: liveStock,
+        error: `Not enough stock. Only ${liveStock.toLocaleString('en-US')} R$ available.`,
       });
       return;
     }
+
+    const orderId = `RP-${Math.floor(1000 + Math.random() * 9000)}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+    const createdAt = new Date().toISOString();
 
     const totalPhp = calculatePricePhp(desiredRobux, Number(store.rate_per_1k));
     const totalUsd = calculateUsdFromPhp(totalPhp, Number(store.php_per_usd));
@@ -517,8 +675,7 @@ app.post('/api/orders', (req, res) => {
         ? `${store.gcash_number}${store.gcash_name ? ` (${store.gcash_name})` : ''}`.slice(0, 120)
         : store.binance_id.slice(0, 120);
 
-    const nextStock = liveStock - desiredRobux;
-
+    // Stock remains untouched when placing an order!
     db.prepare(
       `INSERT INTO orders (
         id, roblox_username, note, desired_robux, total_price,
@@ -539,12 +696,6 @@ app.post('/api/orders', (req, res) => {
       createdAt
     );
 
-    db.prepare('UPDATE store_config SET available_stock = ?, updated_at = ? WHERE id = ?').run(
-      nextStock,
-      createdAt,
-      'main'
-    );
-
     db.exec('COMMIT');
 
     const notifyTopic = getActiveNtfyTopic(store);
@@ -553,7 +704,7 @@ app.post('/api/orders', (req, res) => {
       void sendPhoneNotification(
         notifyTopic,
         `New Robux Order: ${desiredRobux.toLocaleString('en-US')} R$`,
-        `${robloxUsername} ordered ${desiredRobux.toLocaleString('en-US')} R$ (${activeSymbol}${activeTotal.toFixed(2)}) via ${methodLabel}. Order ID: ${orderId}. Stock left: ${nextStock.toLocaleString('en-US')} R$.`
+        `${robloxUsername} placed order ${orderId} (${activeSymbol}${activeTotal.toFixed(2)} via ${methodLabel}). 15-minute payment window started.`
       );
     }
 
@@ -571,7 +722,7 @@ app.post('/api/orders', (req, res) => {
         buyerContact: '',
         status: 'Pending',
       },
-      availableStock: nextStock,
+      availableStock: liveStock,
     });
   } catch (error) {
     try {
@@ -585,6 +736,8 @@ app.post('/api/orders', (req, res) => {
 });
 
 app.get('/api/orders/:id/status', (req, res) => {
+  cleanupExpiredOrders();
+
   const orderId = String(req.params.id || '').trim();
   if (!ID_REGEX.test(orderId)) {
     res.status(400).json({ error: 'Invalid order ID.' });
@@ -624,6 +777,8 @@ app.get('/api/orders/:id/status', (req, res) => {
   });
 });
 
+// Buyer submits payment proof / receipt
+// Stock is NOT deducted here; seller reviews receipt and marks Delivered to deduct stock!
 app.post('/api/receipts', (req, res) => {
   const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
   const robloxUsername =
@@ -667,8 +822,8 @@ app.post('/api/receipts', (req, res) => {
   }
 
   const order = db
-    .prepare('SELECT id, status FROM orders WHERE id = ?')
-    .get(orderId) as { id: string; status: string } | undefined;
+    .prepare('SELECT id, desired_robux, status FROM orders WHERE id = ?')
+    .get(orderId) as { id: string; desired_robux: number; status: string } | undefined;
 
   if (!order) {
     res.status(404).json({ error: `Order ${orderId} was not found.` });
@@ -682,72 +837,85 @@ app.post('/api/receipts', (req, res) => {
   const receiptId = `RCP-${Math.floor(1000 + Math.random() * 9000)}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
   const createdAt = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO receipts (
-      id, order_id, roblox_username, buyer_contact, payment_method,
-      amount_label, message, screenshot_data, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    receiptId,
-    orderId,
-    robloxUsername.slice(0, 30),
-    '',
-    paymentMethod,
-    amountLabel.slice(0, 60),
-    message.slice(0, 500),
-    screenshotData,
-    createdAt
-  );
-
-  const store = getStoreRow();
-  const notifyTopic = getActiveNtfyTopic(store);
-  if (notifyTopic) {
-    const methodLabel = paymentMethod === 'Binance' ? 'BEP20' : 'GCash';
-    void sendPhoneNotification(
-      notifyTopic,
-      `Payment Proof: ${orderId}`,
-      `${robloxUsername} sent proof (${amountLabel} via ${methodLabel}): ${message.slice(0, 180)}`
+  try {
+    db.prepare(
+      `INSERT INTO receipts (
+        id, order_id, roblox_username, buyer_contact, payment_method,
+        amount_label, message, screenshot_data, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      receiptId,
+      orderId,
+      robloxUsername.slice(0, 30),
+      '',
+      paymentMethod,
+      amountLabel.slice(0, 60),
+      message.slice(0, 500),
+      screenshotData,
+      createdAt
     );
-  }
 
-  res.status(201).json({ id: receiptId });
+    const storeRow = getStoreRow();
+    const notifyTopic = getActiveNtfyTopic(storeRow);
+    if (notifyTopic) {
+      const methodLabel = paymentMethod === 'Binance' ? 'BEP20' : 'GCash';
+      void sendPhoneNotification(
+        notifyTopic,
+        `Payment Proof Received: ${orderId}`,
+        `${robloxUsername} uploaded proof for ${amountLabel} via ${methodLabel}. Check receipts & mark Delivered to deduct stock!`
+      );
+    }
+
+    res.status(201).json({ id: receiptId });
+  } catch (error) {
+    console.error('Submit receipt error:', error);
+    res.status(500).json({ error: 'Could not submit payment proof. Please try again.' });
+  }
+});
+
+// ==================== SELLER PROTECTED ENDPOINTS ====================
+
+app.get('/api/seller/store', requireSeller, (_req, res) => {
+  const row = getStoreRow();
+  res.json({
+    ...toPublicStore(row),
+    sellerPinConfigured: Boolean(row.seller_pin_hash || ENV_SELLER_PASSCODE),
+  });
 });
 
 app.put('/api/seller/store', requireSeller, (req, res) => {
   const storeName =
-    (typeof req.body?.storeName === 'string' ? req.body.storeName.trim().slice(0, 40) : '') ||
-    'RobuxPlus';
+    typeof req.body?.storeName === 'string' ? req.body.storeName.trim() : '';
   const ratePer1k = Number(req.body?.ratePer1k);
+  const currencySymbol = req.body?.currencySymbol === '$' ? '$' : '₱';
   const phpPerUsd = Number(req.body?.phpPerUsd);
-  const availableStock = Math.round(Number(req.body?.availableStock));
-  const minOrder = Math.round(Number(req.body?.minOrder ?? 100));
-  const maxOrder = Math.round(Number(req.body?.maxOrder ?? 100000));
+  const availableStock = Math.max(0, Math.floor(Number(req.body?.availableStock) || 0));
+  const minOrder = Math.max(1, Math.floor(Number(req.body?.minOrder) || 100));
+  const maxOrder = Math.max(minOrder, Math.floor(Number(req.body?.maxOrder) || 100000));
   const contactHandle =
-    typeof req.body?.contactHandle === 'string' ? req.body.contactHandle.trim().slice(0, 80) : '';
+    typeof req.body?.contactHandle === 'string' ? req.body.contactHandle.trim() : '';
   const gcashNumber =
-    typeof req.body?.gcashNumber === 'string' ? req.body.gcashNumber.trim().slice(0, 40) : '';
+    typeof req.body?.gcashNumber === 'string' ? req.body.gcashNumber.trim() : '';
   const gcashName =
-    typeof req.body?.gcashName === 'string' ? req.body.gcashName.trim().slice(0, 60) : '';
+    typeof req.body?.gcashName === 'string' ? req.body.gcashName.trim() : '';
   const binanceId =
-    typeof req.body?.binanceId === 'string' ? req.body.binanceId.trim().slice(0, 80) : '';
+    typeof req.body?.binanceId === 'string' ? req.body.binanceId.trim() : '';
   const binanceNote =
-    typeof req.body?.binanceNote === 'string' ? req.body.binanceNote.trim().slice(0, 100) : '';
+    typeof req.body?.binanceNote === 'string' ? req.body.binanceNote.trim() : '';
 
-  if (!Number.isFinite(ratePer1k) || ratePer1k <= 0 || ratePer1k > 100000) {
-    res.status(400).json({ error: 'Rate must be between 1 and 100,000.' });
+  if (!storeName || storeName.length > 50) {
+    res.status(400).json({ error: 'Store name must be between 1 and 50 characters.' });
     return;
   }
-  if (!Number.isFinite(phpPerUsd) || phpPerUsd < 1 || phpPerUsd > 1000) {
-    res.status(400).json({ error: 'USD exchange rate must be between 1 and 1,000.' });
+  if (!Number.isFinite(ratePer1k) || ratePer1k <= 0) {
+    res.status(400).json({ error: 'Enter a valid rate per 1,000 Robux.' });
     return;
   }
-  if (!Number.isFinite(availableStock) || availableStock < 0 || availableStock > 100000000) {
-    res.status(400).json({ error: 'Available stock must be 0 or higher.' });
+  if (!Number.isFinite(phpPerUsd) || phpPerUsd <= 0) {
+    res.status(400).json({ error: 'Enter a valid PHP per USD exchange rate.' });
     return;
   }
 
-  const safeMin = Math.max(1, Math.min(100000, Number.isFinite(minOrder) ? minOrder : 100));
-  const safeMax = Math.max(100, Math.min(1000000, Number.isFinite(maxOrder) ? maxOrder : 100000));
   const updatedAt = new Date().toISOString();
 
   db.prepare(
@@ -769,43 +937,48 @@ app.put('/api/seller/store', requireSeller, (req, res) => {
   ).run(
     storeName,
     ratePer1k,
-    '₱',
+    currencySymbol,
     phpPerUsd,
     availableStock,
-    safeMin,
-    safeMax,
-    contactHandle,
-    gcashNumber,
-    gcashName,
-    binanceId,
-    binanceNote || 'BNB or USDT (BEP20 / BSC Network Only)',
+    minOrder,
+    maxOrder,
+    contactHandle.slice(0, 100),
+    gcashNumber.slice(0, 50),
+    gcashName.slice(0, 60),
+    binanceId.slice(0, 120),
+    binanceNote.slice(0, 120),
     updatedAt,
     'main'
   );
 
-  res.json(toPublicStore(getStoreRow()));
+  const updatedRow = getStoreRow();
+  res.json(toPublicStore(updatedRow));
 });
 
 app.get('/api/seller/orders', requireSeller, (_req, res) => {
+  cleanupExpiredOrders();
   const rows = db
-    .prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT 50')
+    .prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT 200')
     .all() as OrderRow[];
   res.json({ orders: rows.map(toOrderDto) });
 });
 
+// Update order status:
+// CRITICAL: Stock is deducted ONLY when status becomes 'Delivered'!
+// If previously Delivered and now cancelled/reverted, stock is restored.
+// If was Pending and cancelled, stock was never deducted, so stock is unchanged.
 app.patch('/api/seller/orders/:id', requireSeller, (req, res) => {
   const orderId = String(req.params.id || '').trim();
+  const targetStatus =
+    req.body?.status === 'Delivered' || req.body?.status === 'Cancelled'
+      ? req.body.status
+      : 'Pending';
+  const restoreStockFlag = Boolean(req.body?.restoreStock);
+
   if (!ID_REGEX.test(orderId)) {
     res.status(400).json({ error: 'Invalid order ID.' });
     return;
   }
-
-  const status = req.body?.status;
-  if (status !== 'Pending' && status !== 'Delivered' && status !== 'Cancelled') {
-    res.status(400).json({ error: 'Invalid order status.' });
-    return;
-  }
-  const restoreStock = Boolean(req.body?.restoreStock);
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -815,45 +988,56 @@ app.patch('/api/seller/orders/:id', requireSeller, (req, res) => {
 
     if (!existing) {
       db.exec('ROLLBACK');
-      res.status(404).json({ error: `Order ${orderId} not found.` });
+      res.status(404).json({ error: `Order ${orderId} was not found.` });
       return;
     }
 
-    db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, orderId);
-
     const store = getStoreRow();
-    let nextStock = Number(store.available_stock);
+    let currentStock = Number(store.available_stock);
+    const orderRobux = Number(existing.desired_robux);
 
-    if (restoreStock && status === 'Cancelled' && existing.status !== 'Cancelled') {
-      nextStock += Number(existing.desired_robux);
-      db.prepare('UPDATE store_config SET available_stock = ?, updated_at = ? WHERE id = ?').run(
-        nextStock,
-        new Date().toISOString(),
-        'main'
-      );
+    if (targetStatus === 'Delivered' && existing.status !== 'Delivered') {
+      // Deduct stock upon marking Delivered!
+      currentStock = Math.max(0, currentStock - orderRobux);
+    } else if (existing.status === 'Delivered' && targetStatus !== 'Delivered') {
+      // Order was delivered, but seller is cancelling or reverting it -> restore stock
+      currentStock = currentStock + orderRobux;
+    } else if (targetStatus === 'Cancelled' && restoreStockFlag && existing.status === 'Delivered') {
+      currentStock = currentStock + orderRobux;
     }
+    // If existing.status === 'Pending' and targetStatus === 'Cancelled': stock was never deducted, so stock is untouched!
+
+    db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(targetStatus, orderId);
+    db.prepare('UPDATE store_config SET available_stock = ?, updated_at = ? WHERE id = ?').run(
+      currentStock,
+      new Date().toISOString(),
+      'main'
+    );
 
     db.exec('COMMIT');
 
-    const updatedOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as OrderRow;
+    const updatedOrder = db
+      .prepare('SELECT * FROM orders WHERE id = ?')
+      .get(orderId) as OrderRow;
+
     res.json({
       order: toOrderDto(updatedOrder),
-      availableStock: nextStock,
+      availableStock: currentStock,
     });
   } catch (error) {
     try {
       db.exec('ROLLBACK');
     } catch {
-      // ignore rollback errors
+      // ignore
     }
-    console.error('Update order error:', error);
-    res.status(500).json({ error: 'Could not update order.' });
+    console.error('Update order status error:', error);
+    res.status(500).json({ error: 'Could not update order status.' });
   }
 });
 
 app.get('/api/seller/receipts', requireSeller, (_req, res) => {
   const rows = db
-    .prepare('SELECT * FROM receipts ORDER BY created_at DESC LIMIT 40')
+    .prepare('SELECT * FROM receipts ORDER BY created_at DESC LIMIT 100')
     .all() as ReceiptRow[];
   res.json({ receipts: rows.map(toReceiptDto) });
 });
@@ -878,53 +1062,51 @@ app.get('/api/seller/notifications', requireSeller, (_req, res) => {
 
 app.put('/api/seller/notifications', requireSeller, (req, res) => {
   if (ENV_NTFY_TOPIC && NTFY_TOPIC_REGEX.test(ENV_NTFY_TOPIC)) {
-    res.status(403).json({ error: 'Notification topic is set via environment secrets.' });
+    res.status(403).json({
+      error: 'Phone notification topic is locked via the NTFY_TOPIC environment secret.',
+    });
     return;
   }
-  const ntfyTopic =
+
+  const rawTopic =
     typeof req.body?.ntfyTopic === 'string' ? req.body.ntfyTopic.trim() : '';
 
-  if (ntfyTopic !== '' && !NTFY_TOPIC_REGEX.test(ntfyTopic)) {
+  if (rawTopic && !NTFY_TOPIC_REGEX.test(rawTopic)) {
     res.status(400).json({
-      error:
-        'Topic must be 8–64 characters using only letters, numbers, hyphens (-), or underscores (_).',
+      error: 'Topic must be 8–64 characters using letters, numbers, underscores, or hyphens.',
     });
     return;
   }
 
   db.prepare('UPDATE store_config SET ntfy_topic = ?, updated_at = ? WHERE id = ?').run(
-    ntfyTopic,
+    rawTopic,
     new Date().toISOString(),
     'main'
   );
 
-  res.json({ ntfyTopic });
+  res.json({ ntfyTopic: rawTopic });
 });
 
 app.post('/api/seller/notifications/test', requireSeller, async (req, res) => {
-  const row = getStoreRow();
-  const candidate =
-    typeof req.body?.ntfyTopic === 'string' ? req.body.ntfyTopic.trim() : '';
-  const topic =
-    ENV_NTFY_TOPIC && NTFY_TOPIC_REGEX.test(ENV_NTFY_TOPIC)
-      ? ENV_NTFY_TOPIC
-      : NTFY_TOPIC_REGEX.test(candidate)
-        ? candidate
-        : getActiveNtfyTopic(row);
+  const store = getStoreRow();
+  const testTopic =
+    typeof req.body?.ntfyTopic === 'string' && req.body.ntfyTopic.trim()
+      ? req.body.ntfyTopic.trim()
+      : getActiveNtfyTopic(store);
 
-  if (!topic) {
-    res.status(400).json({ error: 'Enter or generate a notification topic first.' });
+  if (!testTopic) {
+    res.status(400).json({ error: 'Please enter or save a phone notification topic first.' });
     return;
   }
 
   const result = await sendPhoneNotification(
-    topic,
-    `${row.store_name} Test Alert`,
-    'Phone notifications are connected! You will get a ping here whenever a buyer orders or sends a receipt.'
+    testTopic,
+    '🔔 RobuxPlus Test Alert',
+    `Phone push notifications are working! Time: ${new Date().toLocaleTimeString()}`
   );
 
   if (!result.ok) {
-    res.status(502).json({ error: result.error || 'Could not send test alert.' });
+    res.status(502).json({ error: result.error || 'Failed to send test alert.' });
     return;
   }
 
@@ -932,15 +1114,14 @@ app.post('/api/seller/notifications/test', requireSeller, async (req, res) => {
 });
 
 async function startServer() {
-  if (process.env.NODE_ENV === 'production') {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+  if (process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(__dirname, 'dist'))) {
+    app.use(express.static(path.resolve(__dirname, 'dist')));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
     });
   } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
+    const { createServer } = await import('vite');
+    const vite = await createServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
@@ -948,7 +1129,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RobuxPlus server running on http://0.0.0.0:${PORT}`);
+    console.log(`RobuxPlus server running on http://localhost:${PORT}`);
   });
 }
 

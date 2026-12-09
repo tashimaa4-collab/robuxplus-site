@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Clock,
@@ -10,13 +11,17 @@ import {
   RotateCcw,
   Send,
   Trash2,
+  UserCheck,
   XCircle,
 } from 'lucide-react';
 import {
   createOrder,
   fetchOrderStatus,
+  fetchRobloxUser,
   fetchStoreConfig,
   OrderStatusInfo,
+  RobloxLookupResult,
+  RobloxUser,
   submitReceipt,
 } from '../api';
 import { RobuxIcon } from './RobuxIcon';
@@ -131,6 +136,18 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
   const [sentReceiptId, setSentReceiptId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Roblox Avatar & Display Name lookup state
+  const [robloxLookupLoading, setRobloxLookupLoading] = useState(false);
+  const [robloxLookupResult, setRobloxLookupResult] = useState<RobloxLookupResult | null>(null);
+  const [robloxLookupError, setRobloxLookupError] = useState<string | null>(null);
+  const [selectedRobloxUser, setSelectedRobloxUser] = useState<RobloxUser | null>(null);
+
+  // Order slip avatar cache
+  const [slipAvatarUrl, setSlipAvatarUrl] = useState<string | null>(null);
+
+  // 15-Minute Countdown timer state for pending orders
+  const [timeRemainingSeconds, setTimeRemainingSeconds] = useState<number | null>(null);
+
   useEffect(() => {
     try {
       if (completedOrder) {
@@ -142,6 +159,96 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
       // ignore storage errors
     }
   }, [completedOrder]);
+
+  // Debounced Roblox Username & Display Name lookup
+  useEffect(() => {
+    const clean = robloxUsername.trim().replace(/^@/, '');
+    if (clean.length < 3) {
+      setRobloxLookupResult(null);
+      setRobloxLookupError(null);
+      setRobloxLookupLoading(false);
+      setSelectedRobloxUser(null);
+      return;
+    }
+
+    if (selectedRobloxUser && selectedRobloxUser.username.toLowerCase() === clean.toLowerCase()) {
+      return;
+    }
+
+    setRobloxLookupLoading(true);
+    setRobloxLookupError(null);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetchRobloxUser(clean);
+        setRobloxLookupResult(res);
+        if (res.exactMatch) {
+          setSelectedRobloxUser(res.exactMatch);
+        } else if (res.matches.length === 1) {
+          setSelectedRobloxUser(res.matches[0]);
+        } else {
+          // Multiple accounts with this display name
+          setSelectedRobloxUser(null);
+        }
+      } catch (err) {
+        setRobloxLookupResult(null);
+        setSelectedRobloxUser(null);
+        setRobloxLookupError(
+          err instanceof Error && err.message.includes('404')
+            ? `No Roblox player found matching "${clean}".`
+            : 'Could not lookup Roblox account.'
+        );
+      } finally {
+        setRobloxLookupLoading(false);
+      }
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [robloxUsername]);
+
+  // 15-Minute Countdown Timer Hook for Pending Orders
+  useEffect(() => {
+    if (!completedOrder || completedOrder.status !== 'Pending') {
+      setTimeRemainingSeconds(null);
+      return;
+    }
+
+    const updateTimer = () => {
+      const createdMs = new Date(completedOrder.createdAt).getTime();
+      const expiryMs = createdMs + 15 * 60 * 1000;
+      const diffSec = Math.max(0, Math.floor((expiryMs - Date.now()) / 1000));
+      setTimeRemainingSeconds(diffSec);
+
+      if (diffSec === 0 && completedOrder.status === 'Pending') {
+        refreshCompletedOrderStatus(completedOrder.id, false);
+      }
+    };
+
+    updateTimer();
+    const interval = window.setInterval(updateTimer, 1000);
+    return () => window.clearInterval(interval);
+  }, [completedOrder?.id, completedOrder?.createdAt, completedOrder?.status]);
+
+  // Fetch avatar for order slip if not already loaded
+  useEffect(() => {
+    if (!completedOrder?.robloxUsername) {
+      setSlipAvatarUrl(null);
+      return;
+    }
+    if (selectedRobloxUser?.avatarUrl && selectedRobloxUser.username.toLowerCase() === completedOrder.robloxUsername.toLowerCase()) {
+      setSlipAvatarUrl(selectedRobloxUser.avatarUrl);
+      return;
+    }
+    let cancelled = false;
+    void fetchRobloxUser(completedOrder.robloxUsername).then((res) => {
+      if (!cancelled && res.exactMatch?.avatarUrl) {
+        setSlipAvatarUrl(res.exactMatch.avatarUrl);
+      }
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [completedOrder?.robloxUsername, selectedRobloxUser]);
 
   const refreshCompletedOrderStatus = async (orderId: string, showSpinner = false) => {
     if (showSpinner) setCheckingStatus(true);
@@ -619,22 +726,146 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="roblox-username"
-                      className="block text-sm font-medium text-zinc-200 mb-1"
-                    >
-                      Roblox Username
-                    </label>
-                    <input
-                      id="roblox-username"
-                      type="text"
-                      required
-                      maxLength={30}
-                      placeholder="e.g. Builderman"
-                      value={robloxUsername}
-                      onChange={(e) => setRobloxUsername(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 bg-[#232527] border border-[#393B3D] rounded-md focus:outline-none focus:ring-2 focus:ring-[#F5B731]"
-                    />
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="roblox-username"
+                        className="block text-sm font-medium text-zinc-200"
+                      >
+                        Roblox Username
+                      </label>
+                      {robloxLookupLoading && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-[#F5B731]">
+                          <RefreshCw className="w-3 h-3 animate-spin" />
+                          <span>Checking player...</span>
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <input
+                        id="roblox-username"
+                        type="text"
+                        required
+                        maxLength={30}
+                        placeholder="e.g. Builderman (type username or display name)"
+                        value={robloxUsername}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setRobloxUsername(val);
+                          if (selectedRobloxUser && selectedRobloxUser.username.toLowerCase() !== val.trim().toLowerCase()) {
+                            setSelectedRobloxUser(null);
+                          }
+                        }}
+                        className="w-full px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 bg-[#232527] border border-[#393B3D] rounded-md focus:outline-none focus:ring-2 focus:ring-[#F5B731]"
+                      />
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      Type your <strong>Roblox username</strong> (e.g. @builderman). If you type a display name, choose your account below.
+                    </p>
+
+                    {/* Confirmed Avatar Preview Card */}
+                    {selectedRobloxUser && (
+                      <div className="mt-2.5 p-3 rounded-lg bg-[#14231E] border border-[#00B06F] flex items-center justify-between gap-3 animate-fadeIn">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {selectedRobloxUser.avatarUrl ? (
+                            <img
+                              src={selectedRobloxUser.avatarUrl}
+                              alt={selectedRobloxUser.username}
+                              className="w-11 h-11 rounded-full border-2 border-[#00B06F] bg-[#111216] object-cover shrink-0 shadow-md"
+                            />
+                          ) : (
+                            <div className="w-11 h-11 rounded-full border-2 border-[#00B06F] bg-[#111216] flex items-center justify-center shrink-0">
+                              <UserCheck className="w-6 h-6 text-[#00B06F]" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-bold text-white text-sm truncate">
+                                {selectedRobloxUser.displayName}
+                              </span>
+                              {selectedRobloxUser.hasVerifiedBadge && (
+                                <span className="text-[10px] px-1.5 py-0.2 rounded bg-blue-500/20 text-blue-400 font-semibold border border-blue-500/30">
+                                  Verified
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-zinc-400 font-mono">
+                              @{selectedRobloxUser.username}
+                            </p>
+                            <p className="text-[11px] text-[#00C47C] font-semibold flex items-center gap-1 mt-0.5">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              Roblox Player Confirmed
+                            </p>
+                          </div>
+                        </div>
+                        {robloxLookupResult && robloxLookupResult.matches.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedRobloxUser(null)}
+                            className="text-[11px] text-[#F5B731] hover:underline cursor-pointer shrink-0 font-medium"
+                          >
+                            Change
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Display Name Detected - Multiple Accounts Picker */}
+                    {!selectedRobloxUser && robloxLookupResult && robloxLookupResult.matches.length > 1 && (
+                      <div className="mt-2.5 p-3 rounded-lg bg-[#232527] border border-[#F5B731]/70">
+                        <div className="flex items-start gap-2 mb-2">
+                          <AlertTriangle className="w-4 h-4 text-[#F5B731] shrink-0 mt-0.5" />
+                          <div>
+                            <p className="text-xs font-bold text-white">Display Name Detected</p>
+                            <p className="text-[11px] text-zinc-300">
+                              Multiple Roblox players have display name &ldquo;{robloxUsername}&rdquo;. Tap your account to lock in your exact username:
+                            </p>
+                          </div>
+                        </div>
+                        <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                          {robloxLookupResult.matches.map((player) => (
+                            <button
+                              key={player.id}
+                              type="button"
+                              onClick={() => {
+                                setRobloxUsername(player.username);
+                                setSelectedRobloxUser(player);
+                              }}
+                              className="w-full flex items-center gap-2.5 p-2 rounded bg-[#191B1F] hover:bg-[#2A2C30] border border-[#393B3D] hover:border-[#F5B731] text-left transition-colors cursor-pointer group"
+                            >
+                              {player.avatarUrl ? (
+                                <img
+                                  src={player.avatarUrl}
+                                  alt={player.username}
+                                  className="w-9 h-9 rounded-full border border-[#393B3D] bg-[#111216] shrink-0 object-cover"
+                                />
+                              ) : (
+                                <div className="w-9 h-9 rounded-full bg-[#111216] border border-[#393B3D] flex items-center justify-center shrink-0">
+                                  <span className="text-xs font-bold text-zinc-400">R$</span>
+                                </div>
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs font-semibold text-white group-hover:text-[#F5B731] truncate">
+                                  {player.displayName}
+                                </p>
+                                <p className="text-[11px] text-zinc-400 font-mono truncate">
+                                  @{player.username}
+                                </p>
+                              </div>
+                              <span className="text-[11px] font-semibold text-[#F5B731] shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+                                Select
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Error / Not Found */}
+                    {robloxLookupError && !robloxLookupLoading && robloxUsername.trim().length >= 3 && !selectedRobloxUser && (
+                      <p className="mt-1.5 text-xs text-red-400">
+                        {robloxLookupError} Make sure you type your exact Roblox username.
+                      </p>
+                    )}
                   </div>
 
                   <div>
@@ -1023,37 +1254,91 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
                     <div>
                       <p className="text-sm font-bold text-red-200">Order Cancelled</p>
                       <p className="text-xs text-red-300/80 mt-0.5">
-                        This order was cancelled and stock was restored. Place a new order or message the seller on Facebook if needed.
+                        This order was cancelled (or 15-minute payment window elapsed). Stock was never deducted. Place a new order or message the seller on Facebook if needed.
                       </p>
                     </div>
                   </div>
                 ) : (
-                  <div className="p-3 rounded-lg bg-[#232527] border border-[#393B3D] flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <Clock className="w-4 h-4 text-[#F5B731] shrink-0" />
-                      <div>
-                        <p className="text-xs font-semibold text-white">Status: Pending</p>
-                        <p className="text-[11px] text-zinc-400">
-                          Auto-updates to Order Delivered once the seller sends your Robux.
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => refreshCompletedOrderStatus(completedOrder.id, true)}
-                      disabled={checkingStatus}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-zinc-200 bg-[#191B1F] border border-[#393B3D] hover:border-zinc-400 rounded cursor-pointer shrink-0 disabled:opacity-50"
+                  <div className="space-y-2">
+                    {/* 15-Minute Countdown Timer Card */}
+                    <div
+                      className={`p-3 rounded-lg border transition-colors ${
+                        timeRemainingSeconds !== null && timeRemainingSeconds <= 180
+                          ? 'bg-red-950/40 border-red-800/70 text-red-200'
+                          : 'bg-[#232527] border-[#393B3D] text-white'
+                      }`}
                     >
-                      <RefreshCw className={`w-3 h-3 ${checkingStatus ? 'animate-spin' : ''}`} />
-                      <span>Check</span>
-                    </button>
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <Clock
+                            className={`w-4 h-4 shrink-0 ${
+                              timeRemainingSeconds !== null && timeRemainingSeconds <= 180
+                                ? 'text-red-400 animate-pulse'
+                                : 'text-[#F5B731]'
+                            }`}
+                          />
+                          <div>
+                            <p className="text-xs font-bold">
+                              {timeRemainingSeconds === 0
+                                ? 'Payment Window Expired'
+                                : timeRemainingSeconds !== null
+                                  ? `Time to Pay: ${Math.floor(timeRemainingSeconds / 60)}:${(timeRemainingSeconds % 60).toString().padStart(2, '0')}`
+                                  : 'Status: Pending (15-min limit)'}
+                            </p>
+                            <p className="text-[11px] text-zinc-400">
+                              {timeRemainingSeconds === 0
+                                ? 'Order will auto-cancel. Stock was never deducted.'
+                                : 'Send proof below before timer expires. Auto-cancels at 00:00.'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => refreshCompletedOrderStatus(completedOrder.id, true)}
+                          disabled={checkingStatus}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-zinc-200 bg-[#191B1F] border border-[#393B3D] hover:border-zinc-400 rounded cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${checkingStatus ? 'animate-spin' : ''}`}
+                          />
+                          <span>Check</span>
+                        </button>
+                      </div>
+
+                      {/* Progress bar */}
+                      {timeRemainingSeconds !== null && timeRemainingSeconds > 0 && (
+                        <div className="mt-2.5 w-full bg-[#111216] h-1.5 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-1000 ${
+                              timeRemainingSeconds <= 180 ? 'bg-red-500' : 'bg-[#F5B731]'
+                            }`}
+                            style={{
+                              width: `${Math.min(100, Math.max(0, (timeRemainingSeconds / 900) * 100))}%`,
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <p className="text-[11px] text-zinc-400 italic px-0.5">
+                      🔒 Stock is only deducted after the seller verifies your proof and marks Delivered.
+                    </p>
                   </div>
                 )}
 
                 <div className="pt-4 border-t border-[#393B3D] space-y-2.5 text-sm">
-                  <div className="flex justify-between gap-4">
-                    <span className="text-zinc-400">Roblox Username</span>
-                    <span className="font-medium text-white">{completedOrder.robloxUsername}</span>
+                  <div className="flex justify-between items-center gap-4">
+                    <span className="text-zinc-400">Roblox Account</span>
+                    <div className="inline-flex items-center gap-2">
+                      {slipAvatarUrl && (
+                        <img
+                          src={slipAvatarUrl}
+                          alt={completedOrder.robloxUsername}
+                          className="w-6 h-6 rounded-full border border-[#00B06F] object-cover shrink-0"
+                        />
+                      )}
+                      <span className="font-semibold text-white">@{completedOrder.robloxUsername}</span>
+                    </div>
                   </div>
                   <div className="flex justify-between gap-4">
                     <span className="text-zinc-400">Robux Amount</span>
@@ -1199,7 +1484,28 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
                 <div className="pt-3 border-t border-[#393B3D] space-y-2.5">
                   <p className="text-xs text-zinc-400 leading-relaxed">
                     Need help, want to follow, or leave a vouch? Message on Facebook:{' '}
-                    <span className="font-semibold text-white">{config.contactHandle}</span>.
+                    {config.contactHandle.startsWith('http://') || config.contactHandle.startsWith('https://') ? (
+                      <a
+                        href={config.contactHandle}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-[#F5B731] hover:underline inline"
+                      >
+                        {config.contactHandle}
+                      </a>
+                    ) : config.contactHandle.includes('facebook.com') || config.contactHandle.includes('fb.com') ? (
+                      <a
+                        href={`https://${config.contactHandle.replace(/^https?:\/\//, '')}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-[#F5B731] hover:underline inline"
+                      >
+                        {config.contactHandle}
+                      </a>
+                    ) : (
+                      <span className="font-semibold text-white">{config.contactHandle}</span>
+                    )}
+                    .
                   </p>
                   <button
                     type="button"

@@ -204,3 +204,29 @@ export async function sendTestSellerNotification(
   });
   return parseJson<{ ok: boolean }>(res);
 }
+
+export interface RobloxUser {
+  id: number;
+  username: string;
+  displayName: string;
+  hasVerifiedBadge: boolean;
+  avatarUrl?: string;
+}
+
+export interface RobloxLookupResult {
+  query: string;
+  exactMatch?: RobloxUser | null;
+  matches: RobloxUser[];
+}
+
+export async function fetchRobloxUser(query: string): Promise<RobloxLookupResult> {
+  const clean = query.trim().replace(/^@/, '');
+  if (!clean) {
+    return { query: '', exactMatch: null, matches: [] };
+  }
+  const res = await fetch(`/api/roblox/user/${encodeURIComponent(clean)}`, {
+    cache: 'no-store',
+  });
+  return parseJson<RobloxLookupResult>(res);
+}
+

@@ -281,11 +281,13 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
     if (!sellerToken || !orderId) return;
     setReceiptActionError(null);
     try {
-      await updateSellerOrderStatus(sellerToken, orderId, 'Delivered', false);
+      const result = await updateSellerOrderStatus(sellerToken, orderId, 'Delivered', false);
       setDeliveredOrderIds((prev) => ({ ...prev, [orderId]: true }));
       setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, status: 'Delivered' } : o))
+        prev.map((o) => (o.id === orderId ? result.order : o))
       );
+      onStockUpdated(result.availableStock);
+      setDraft((prev) => ({ ...prev, availableStock: result.availableStock }));
     } catch (error) {
       setReceiptActionError(handleUnauthorized(error));
     }
@@ -744,14 +746,14 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
                               onClick={() => handleOrderAction(order, 'Delivered', false)}
                               className="px-3 py-1.5 text-xs font-semibold text-white bg-[#00B06F] hover:bg-[#00C47C] rounded cursor-pointer"
                             >
-                              Mark Delivered
+                              Mark Delivered (Deducts {formatRobux(order.desiredRobux)} R$)
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleOrderAction(order, 'Cancelled', true)}
+                              onClick={() => handleOrderAction(order, 'Cancelled', false)}
                               className="px-3 py-1.5 text-xs font-medium text-zinc-300 border border-[#393B3D] hover:bg-[#2F3134] rounded cursor-pointer"
                             >
-                              Cancel &amp; Restore Stock
+                              Cancel Order
                             </button>
                           </div>
                         )}
@@ -861,7 +863,7 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
                             >
                               <Check className="w-3.5 h-3.5" />
                               <span>
-                                {alreadyMarkedDelivered ? 'Order Delivered' : 'Mark Order Delivered'}
+                                {alreadyMarkedDelivered ? 'Order Delivered (Stock Deducted)' : 'Mark Order Delivered & Deduct Stock'}
                               </span>
                             </button>
                             <button

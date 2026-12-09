@@ -95,9 +95,31 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
 
           <div>
             <p className="text-xs font-medium text-zinc-400 mb-1">Seller Facebook</p>
-            <p className="text-sm font-medium text-zinc-200 truncate" title={config.contactHandle}>
-              {config.contactHandle}
-            </p>
+            {config.contactHandle.startsWith('http://') || config.contactHandle.startsWith('https://') ? (
+              <a
+                href={config.contactHandle}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sm font-medium text-[#F5B731] hover:underline truncate block"
+                title={config.contactHandle}
+              >
+                {config.contactHandle}
+              </a>
+            ) : config.contactHandle.includes('facebook.com') || config.contactHandle.includes('fb.com') ? (
+              <a
+                href={`https://${config.contactHandle.replace(/^https?:\/\//, '')}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-sm font-medium text-[#F5B731] hover:underline truncate block"
+                title={config.contactHandle}
+              >
+                {config.contactHandle}
+              </a>
+            ) : (
+              <p className="text-sm font-medium text-zinc-200 truncate" title={config.contactHandle}>
+                {config.contactHandle}
+              </p>
+            )}
             <p className="text-xs text-zinc-400 mt-0.5">Support, follow &amp; vouches</p>
           </div>
         </div>
