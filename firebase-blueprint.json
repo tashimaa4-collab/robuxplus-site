@@ -1,0 +1,194 @@
+{
+  "entities": {
+    "StoreConfig": {
+      "title": "StoreConfig",
+      "description": "Public storefront configuration including live Robux stock, rate, and GCash/Binance payment handles.",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "ratePer1k": {
+          "type": "number"
+        },
+        "currencySymbol": {
+          "type": "string",
+          "enum": ["₱", "$"]
+        },
+        "phpPerUsd": {
+          "type": "number"
+        },
+        "availableStock": {
+          "type": "number"
+        },
+        "minOrder": {
+          "type": "number"
+        },
+        "maxOrder": {
+          "type": "number"
+        },
+        "contactHandle": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "gcashNumber": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "gcashName": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "binanceId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "binanceNote": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "lastOrderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "storeName",
+        "ratePer1k",
+        "currencySymbol",
+        "availableStock",
+        "minOrder",
+        "maxOrder",
+        "contactHandle",
+        "gcashNumber",
+        "gcashName",
+        "binanceId",
+        "updatedAt"
+      ]
+    },
+    "RobuxOrder": {
+      "title": "RobuxOrder",
+      "description": "Buyer order submitted for Robux via Plus using GCash or Binance.",
+      "type": "object",
+      "properties": {
+        "robloxUsername": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 30
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "desiredRobux": {
+          "type": "number"
+        },
+        "totalPrice": {
+          "type": "number"
+        },
+        "currencySymbol": {
+          "type": "string",
+          "enum": ["₱", "$"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["GCash", "Binance"]
+        },
+        "paymentTarget": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "buyerContact": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Pending", "Delivered", "Cancelled"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "robloxUsername",
+        "desiredRobux",
+        "totalPrice",
+        "currencySymbol",
+        "paymentMethod",
+        "paymentTarget",
+        "status",
+        "createdAt"
+      ]
+    },
+    "PaymentReceipt": {
+      "title": "PaymentReceipt",
+      "description": "Buyer payment proof message, reference number/tx hash, and optional compressed screenshot.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "robloxUsername": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "buyerContact": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["GCash", "Binance"]
+        },
+        "amountLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "screenshotData": {
+          "type": "string",
+          "maxLength": 220000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "orderId",
+        "robloxUsername",
+        "paymentMethod",
+        "amountLabel",
+        "message",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/store/{docId}": {
+      "schema": { "$ref": "#/entities/StoreConfig" },
+      "description": "Public storefront configuration at /store/main."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/RobuxOrder" },
+      "description": "Buyer orders created publicly and managed by the verified seller."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/PaymentReceipt" },
+      "description": "Buyer payment proof messages and screenshots visible only to the seller."
+    }
+  }
+}

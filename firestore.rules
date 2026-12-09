@@ -1,0 +1,209 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'tashimaa4@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidStoreConfig(data) {
+      return data.keys().hasAll([
+          'storeName',
+          'ratePer1k',
+          'currencySymbol',
+          'availableStock',
+          'minOrder',
+          'maxOrder',
+          'contactHandle',
+          'gcashNumber',
+          'gcashName',
+          'binanceId',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'storeName',
+          'ratePer1k',
+          'currencySymbol',
+          'phpPerUsd',
+          'availableStock',
+          'minOrder',
+          'maxOrder',
+          'contactHandle',
+          'gcashNumber',
+          'gcashName',
+          'binanceId',
+          'binanceNote',
+          'lastOrderId',
+          'updatedAt'
+        ])
+        && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 40
+        && data.ratePer1k is number && data.ratePer1k > 0 && data.ratePer1k <= 100000
+        && data.currencySymbol is string && (data.currencySymbol == '₱' || data.currencySymbol == '$')
+        && (!('phpPerUsd' in data) || (data.phpPerUsd is number && data.phpPerUsd >= 1 && data.phpPerUsd <= 1000))
+        && data.availableStock is number && data.availableStock >= 0 && data.availableStock <= 100000000
+        && data.minOrder is number && data.minOrder >= 1 && data.minOrder <= 100000
+        && data.maxOrder is number && data.maxOrder >= 100 && data.maxOrder <= 1000000
+        && data.contactHandle is string && data.contactHandle.size() <= 80
+        && data.gcashNumber is string && data.gcashNumber.size() <= 40
+        && data.gcashName is string && data.gcashName.size() <= 60
+        && data.binanceId is string && data.binanceId.size() <= 80
+        && (!('binanceNote' in data) || (data.binanceNote is string && data.binanceNote.size() <= 100))
+        && (!('lastOrderId' in data) || isValidId(data.lastOrderId))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'robloxUsername',
+          'desiredRobux',
+          'totalPrice',
+          'currencySymbol',
+          'paymentMethod',
+          'paymentTarget',
+          'status',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'robloxUsername',
+          'note',
+          'desiredRobux',
+          'totalPrice',
+          'currencySymbol',
+          'paymentMethod',
+          'paymentTarget',
+          'buyerContact',
+          'status',
+          'createdAt'
+        ])
+        && data.robloxUsername is string && data.robloxUsername.size() >= 3 && data.robloxUsername.size() <= 30
+        && (!('note' in data) || (data.note is string && data.note.size() <= 160))
+        && data.desiredRobux is number && data.desiredRobux >= 1 && data.desiredRobux <= 100000
+        && data.totalPrice is number && data.totalPrice >= 0 && data.totalPrice <= 1000000
+        && data.currencySymbol is string && (data.currencySymbol == '₱' || data.currencySymbol == '$')
+        && data.paymentMethod is string && (data.paymentMethod == 'GCash' || data.paymentMethod == 'Binance')
+        && data.paymentTarget is string && data.paymentTarget.size() <= 120
+        && (!('buyerContact' in data) || (data.buyerContact is string && data.buyerContact.size() <= 80))
+        && data.status is string && (data.status == 'Pending' || data.status == 'Delivered' || data.status == 'Cancelled')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReceipt(data) {
+      return data.keys().hasAll([
+          'orderId',
+          'robloxUsername',
+          'paymentMethod',
+          'amountLabel',
+          'message',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId',
+          'robloxUsername',
+          'buyerContact',
+          'paymentMethod',
+          'amountLabel',
+          'message',
+          'screenshotData',
+          'createdAt'
+        ])
+        && isValidId(data.orderId)
+        && data.robloxUsername is string && data.robloxUsername.size() >= 1 && data.robloxUsername.size() <= 30
+        && (!('buyerContact' in data) || (data.buyerContact is string && data.buyerContact.size() <= 80))
+        && data.paymentMethod is string && (data.paymentMethod == 'GCash' || data.paymentMethod == 'Binance')
+        && data.amountLabel is string && data.amountLabel.size() >= 1 && data.amountLabel.size() <= 60
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && (!('screenshotData' in data) || (data.screenshotData is string && data.screenshotData.size() <= 220000 && data.screenshotData.matches('^data:image/(jpeg|png|webp);base64,.*$')))
+        && data.createdAt is timestamp;
+    }
+
+    match /test/connection {
+      allow get: if true;
+    }
+
+    match /store/{docId} {
+      allow get: if isValidId(docId) && docId == 'main';
+      allow create: if isAdmin()
+        && isValidId(docId)
+        && docId == 'main'
+        && isValidStoreConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId)
+        && docId == 'main'
+        && isValidStoreConfig(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'storeName',
+            'ratePer1k',
+            'currencySymbol',
+            'phpPerUsd',
+            'availableStock',
+            'minOrder',
+            'maxOrder',
+            'contactHandle',
+            'gcashNumber',
+            'gcashName',
+            'binanceId',
+            'binanceNote',
+            'updatedAt'
+          ]))
+          ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['availableStock', 'lastOrderId', 'updatedAt'])
+            && 'lastOrderId' in incoming()
+            && isValidId(incoming().lastOrderId)
+            && incoming().availableStock >= 0
+            && incoming().availableStock < existing().availableStock
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId)).data.desiredRobux
+               == (existing().availableStock - incoming().availableStock)
+          )
+        );
+    }
+
+    match /orders/{orderId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().status == 'Pending'
+        && incoming().createdAt == request.time
+        && getAfter(/databases/$(database)/documents/store/main).data.lastOrderId == orderId;
+      allow update: if isAdmin()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    match /receipts/{receiptId} {
+      allow get, list, delete: if isAdmin();
+      allow create: if isValidId(receiptId)
+        && isValidReceipt(incoming())
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/orders/$(incoming().orderId))
+        && get(/databases/$(database)/documents/orders/$(incoming().orderId)).data.status == 'Pending';
+    }
+  }
+}

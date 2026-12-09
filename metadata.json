@@ -1,0 +1,6 @@
+{
+  "name": "RobuxPlus",
+  "description": "Buy Robux direct via Robux Plus with live stock tracking, PHP and USD pricing, GCash & BEP20 payments, and instant receipt proof upload.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
