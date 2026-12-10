@@ -74,6 +74,16 @@ db.exec(`
     screenshot_data TEXT,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    order_id TEXT NOT NULL DEFAULT '',
+    sender_role TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `);
 
 db.prepare(
@@ -108,6 +118,12 @@ const storeColumns = db
 if (!storeColumns.some((col) => col.name === 'ntfy_topic')) {
   db.exec("ALTER TABLE store_config ADD COLUMN ntfy_topic TEXT DEFAULT ''");
 }
+if (!storeColumns.some((col) => col.name === 'is_online')) {
+  db.exec('ALTER TABLE store_config ADD COLUMN is_online INTEGER DEFAULT 1');
+}
+if (!storeColumns.some((col) => col.name === 'offline_message')) {
+  db.exec("ALTER TABLE store_config ADD COLUMN offline_message TEXT DEFAULT ''");
+}
 
 type StoreRow = {
   id: string;
@@ -125,6 +141,8 @@ type StoreRow = {
   binance_note: string;
   seller_pin_hash: string | null;
   ntfy_topic: string | null;
+  is_online?: number | null;
+  offline_message?: string | null;
   updated_at: string;
 };
 
@@ -154,6 +172,28 @@ type ReceiptRow = {
   created_at: string;
 };
 
+type MessageRow = {
+  id: string;
+  thread_id: string;
+  sender_name: string;
+  order_id: string;
+  sender_role: string;
+  message: string;
+  created_at: string;
+};
+
+function toMessageDto(row: MessageRow) {
+  return {
+    id: row.id,
+    threadId: row.thread_id,
+    senderName: row.sender_name,
+    orderId: row.order_id || '',
+    senderRole: row.sender_role === 'seller' ? 'seller' : 'buyer',
+    message: row.message,
+    createdAt: row.created_at,
+  };
+}
+
 function getStoreRow(): StoreRow {
   const row = db
     .prepare('SELECT * FROM store_config WHERE id = ?')
@@ -178,6 +218,9 @@ function toPublicStore(row: StoreRow) {
     gcashName: row.gcash_name,
     binanceId: row.binance_id,
     binanceNote: row.binance_note,
+    isOnline:
+      row.is_online === undefined || row.is_online === null ? true : Boolean(row.is_online),
+    offlineMessage: row.offline_message || '',
   };
 }
 
@@ -902,6 +945,9 @@ app.put('/api/seller/store', requireSeller, (req, res) => {
     typeof req.body?.binanceId === 'string' ? req.body.binanceId.trim() : '';
   const binanceNote =
     typeof req.body?.binanceNote === 'string' ? req.body.binanceNote.trim() : '';
+  const isOnline = req.body?.isOnline === undefined ? 1 : req.body?.isOnline ? 1 : 0;
+  const offlineMessage =
+    typeof req.body?.offlineMessage === 'string' ? req.body.offlineMessage.trim() : '';
 
   if (!storeName || storeName.length > 50) {
     res.status(400).json({ error: 'Store name must be between 1 and 50 characters.' });
@@ -932,6 +978,8 @@ app.put('/api/seller/store', requireSeller, (req, res) => {
       gcash_name = ?,
       binance_id = ?,
       binance_note = ?,
+      is_online = ?,
+      offline_message = ?,
       updated_at = ?
     WHERE id = ?`
   ).run(
@@ -947,9 +995,34 @@ app.put('/api/seller/store', requireSeller, (req, res) => {
     gcashName.slice(0, 60),
     binanceId.slice(0, 120),
     binanceNote.slice(0, 120),
+    isOnline,
+    offlineMessage.slice(0, 200),
     updatedAt,
     'main'
   );
+
+  const updatedRow = getStoreRow();
+  res.json(toPublicStore(updatedRow));
+});
+
+// Quick toggle shop status between Online & Offline
+app.patch('/api/seller/store/status', requireSeller, (req, res) => {
+  const isOnline = req.body?.isOnline ? 1 : 0;
+  const rawOfflineMessage =
+    typeof req.body?.offlineMessage === 'string' ? req.body.offlineMessage.trim() : null;
+
+  const now = new Date().toISOString();
+  if (rawOfflineMessage !== null) {
+    db.prepare(
+      'UPDATE store_config SET is_online = ?, offline_message = ?, updated_at = ? WHERE id = ?'
+    ).run(isOnline, rawOfflineMessage.slice(0, 200), now, 'main');
+  } else {
+    db.prepare('UPDATE store_config SET is_online = ?, updated_at = ? WHERE id = ?').run(
+      isOnline,
+      now,
+      'main'
+    );
+  }
 
   const updatedRow = getStoreRow();
   res.json(toPublicStore(updatedRow));
@@ -1110,6 +1183,123 @@ app.post('/api/seller/notifications/test', requireSeller, async (req, res) => {
     return;
   }
 
+  res.json({ ok: true });
+});
+
+// ==================== IN-APP BUYER <-> SELLER MESSAGING ====================
+
+app.get('/api/messages', (req, res) => {
+  const threadId = typeof req.query?.threadId === 'string' ? req.query.threadId.trim() : '';
+  if (!threadId || !ID_REGEX.test(threadId)) {
+    res.json({ messages: [] });
+    return;
+  }
+  const rows = db
+    .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT 150')
+    .all(threadId) as MessageRow[];
+  res.json({ messages: rows.map(toMessageDto) });
+});
+
+app.post('/api/messages', (req, res) => {
+  const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId.trim() : '';
+  const senderName =
+    typeof req.body?.senderName === 'string' ? req.body.senderName.trim() : '';
+  const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+
+  if (!ID_REGEX.test(threadId)) {
+    res.status(400).json({ error: 'Invalid chat thread ID.' });
+    return;
+  }
+  if (senderName.length < 1 || senderName.length > 30) {
+    res.status(400).json({ error: 'Enter your name or Roblox username (1–30 characters).' });
+    return;
+  }
+  if (message.length < 1 || message.length > 500) {
+    res.status(400).json({ error: 'Message must be between 1 and 500 characters.' });
+    return;
+  }
+
+  const msgId = `MSG-${Math.floor(1000 + Math.random() * 9000)}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+  const createdAt = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO messages (id, thread_id, sender_name, order_id, sender_role, message, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(msgId, threadId, senderName.slice(0, 30), orderId.slice(0, 40), 'buyer', message.slice(0, 500), createdAt);
+
+  const storeRow = getStoreRow();
+  const notifyTopic = getActiveNtfyTopic(storeRow);
+  if (notifyTopic) {
+    void sendPhoneNotification(
+      notifyTopic,
+      `New Buyer Message from ${senderName}`,
+      `${orderId ? `[${orderId}] ` : ''}${message.slice(0, 180)}`
+    );
+  }
+
+  res.status(201).json({
+    message: {
+      id: msgId,
+      threadId,
+      senderName: senderName.slice(0, 30),
+      orderId: orderId.slice(0, 40),
+      senderRole: 'buyer',
+      message: message.slice(0, 500),
+      createdAt,
+    },
+  });
+});
+
+app.get('/api/seller/messages', requireSeller, (_req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM messages ORDER BY created_at ASC LIMIT 400')
+    .all() as MessageRow[];
+  res.json({ messages: rows.map(toMessageDto) });
+});
+
+app.post('/api/seller/messages/reply', requireSeller, (req, res) => {
+  const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId.trim() : '';
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+
+  if (!ID_REGEX.test(threadId)) {
+    res.status(400).json({ error: 'Invalid chat thread ID.' });
+    return;
+  }
+  if (message.length < 1 || message.length > 500) {
+    res.status(400).json({ error: 'Reply must be between 1 and 500 characters.' });
+    return;
+  }
+
+  const store = getStoreRow();
+  const msgId = `MSG-${Math.floor(1000 + Math.random() * 9000)}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+  const createdAt = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO messages (id, thread_id, sender_name, order_id, sender_role, message, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(msgId, threadId, store.store_name || 'Seller', '', 'seller', message.slice(0, 500), createdAt);
+
+  res.status(201).json({
+    message: {
+      id: msgId,
+      threadId,
+      senderName: store.store_name || 'Seller',
+      orderId: '',
+      senderRole: 'seller',
+      message: message.slice(0, 500),
+      createdAt,
+    },
+  });
+});
+
+app.delete('/api/seller/messages/:threadId', requireSeller, (req, res) => {
+  const threadId = String(req.params.threadId || '').trim();
+  if (!ID_REGEX.test(threadId)) {
+    res.status(400).json({ error: 'Invalid chat thread ID.' });
+    return;
+  }
+  db.prepare('DELETE FROM messages WHERE thread_id = ?').run(threadId);
   res.json({ ok: true });
 });
 

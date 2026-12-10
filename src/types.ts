@@ -15,6 +15,8 @@ export interface StoreConfig {
   gcashName: string;
   binanceId: string;
   binanceNote: string;
+  isOnline: boolean;
+  offlineMessage?: string;
 }
 
 export interface RobuxOrder {
@@ -43,6 +45,16 @@ export interface PaymentReceipt {
   createdAt: string;
 }
 
+export interface ChatMessage {
+  id: string;
+  threadId: string;
+  senderName: string;
+  orderId: string;
+  senderRole: 'buyer' | 'seller';
+  message: string;
+  createdAt: string;
+}
+
 export const DEFAULT_STORE_CONFIG: StoreConfig = {
   storeName: 'RobuxPlus',
   ratePer1k: 500, // ₱50 per 100 Robux
@@ -56,6 +68,8 @@ export const DEFAULT_STORE_CONFIG: StoreConfig = {
   gcashName: 'Juan D.',
   binanceId: '0x0000000000000000000000000000000000000000',
   binanceNote: 'BNB or USDT (BEP20 / BSC Network Only)',
+  isOnline: true,
+  offlineMessage: '',
 };
 
 export function calculatePricePhp(desiredRobux: number, ratePer1k: number): number {

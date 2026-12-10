@@ -1,4 +1,5 @@
 import {
+  ChatMessage,
   OrderStatus,
   PaymentMethodType,
   PaymentReceipt,
@@ -117,6 +118,22 @@ export async function saveSellerStoreConfig(
   return parseJson<StoreConfig>(res);
 }
 
+export async function updateSellerStoreStatus(
+  token: string,
+  isOnline: boolean,
+  offlineMessage?: string
+): Promise<StoreConfig> {
+  const res = await fetch('/api/seller/store/status', {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ isOnline, offlineMessage }),
+  });
+  return parseJson<StoreConfig>(res);
+}
+
 export async function fetchSellerOrders(token: string): Promise<RobuxOrder[]> {
   const res = await fetch('/api/seller/orders', {
     headers: { Authorization: `Bearer ${token}` },
@@ -229,4 +246,62 @@ export async function fetchRobloxUser(query: string): Promise<RobloxLookupResult
   });
   return parseJson<RobloxLookupResult>(res);
 }
+
+export async function fetchBuyerMessages(threadId: string): Promise<ChatMessage[]> {
+  const res = await fetch(`/api/messages?threadId=${encodeURIComponent(threadId)}`, {
+    cache: 'no-store',
+  });
+  const data = await parseJson<{ messages: ChatMessage[] }>(res);
+  return data.messages;
+}
+
+export async function sendBuyerMessage(input: {
+  threadId: string;
+  senderName: string;
+  orderId?: string;
+  message: string;
+}): Promise<ChatMessage> {
+  const res = await fetch('/api/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const data = await parseJson<{ message: ChatMessage }>(res);
+  return data.message;
+}
+
+export async function fetchSellerMessages(token: string): Promise<ChatMessage[]> {
+  const res = await fetch('/api/seller/messages', {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: 'no-store',
+  });
+  const data = await parseJson<{ messages: ChatMessage[] }>(res);
+  return data.messages;
+}
+
+export async function replySellerMessage(
+  token: string,
+  threadId: string,
+  message: string
+): Promise<ChatMessage> {
+  const res = await fetch('/api/seller/messages/reply', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ threadId, message }),
+  });
+  const data = await parseJson<{ message: ChatMessage }>(res);
+  return data.message;
+}
+
+export async function deleteSellerMessageThread(token: string, threadId: string): Promise<void> {
+  const res = await fetch(`/api/seller/messages/${encodeURIComponent(threadId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  await parseJson<{ ok: boolean }>(res);
+}
+
 

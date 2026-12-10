@@ -6,12 +6,14 @@ import {
   Clock,
   Copy,
   ImagePlus,
+  Maximize2,
   MessageSquare,
   RefreshCw,
   RotateCcw,
   Send,
   Trash2,
   UserCheck,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -40,6 +42,7 @@ interface OrderCalculatorProps {
   amount: number;
   onAmountChange: (val: number) => void;
   onStockUpdated: (nextStock: number) => void;
+  onOpenMessageSeller?: (prefill?: { username?: string; orderId?: string }) => void;
 }
 
 const PACK_OPTIONS = [100, 400, 800, 1700, 4500, 10000];
@@ -99,6 +102,7 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
   amount,
   onAmountChange,
   onStockUpdated,
+  onOpenMessageSeller,
 }) => {
   const [buyerCurrency, setBuyerCurrency] = useState<'PHP' | 'USD'>('PHP');
   const [robloxUsername, setRobloxUsername] = useState('');
@@ -147,6 +151,9 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
 
   // 15-Minute Countdown timer state for pending orders
   const [timeRemainingSeconds, setTimeRemainingSeconds] = useState<number | null>(null);
+
+  // Center-screen enlarged payment & verification modal
+  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -393,6 +400,7 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
 
       onStockUpdated(result.availableStock);
       setCompletedOrder(result.order);
+      setPaymentModalOpen(true);
       setCopiedSlip(false);
       setCopiedTarget(false);
       resetReceiptDraft();
@@ -533,9 +541,44 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
     }
   };
 
+  const getOrderPaymentParts = (order: RobuxOrder) => {
+    if (order.paymentMethod === 'GCash') {
+      const match = order.paymentTarget.match(/^(.+?)\s*\(([^)]+)\)$/);
+      if (match) {
+        return {
+          accountNumber: match[1].trim(),
+          accountName: match[2].trim(),
+          label: 'GCash',
+        };
+      }
+      return {
+        accountNumber: order.paymentTarget,
+        accountName: config.gcashName || 'GCash Account',
+        label: 'GCash',
+      };
+    }
+    return {
+      accountNumber: order.paymentTarget,
+      accountName: config.binanceNote || 'BNB / USDT (BEP20 / BSC Network)',
+      label: 'BNB / USDT (BEP20)',
+    };
+  };
+
   return (
     <section id="order" className="py-8 sm:py-10 bg-[#111216]">
       <div className="max-w-5xl mx-auto px-4 sm:px-6">
+        {!config.isOnline && (
+          <div className="mb-5 p-4 rounded-lg bg-red-950/35 border border-red-800/60 flex items-start gap-3">
+            <span className="w-2.5 h-2.5 rounded-full bg-red-400 mt-1.5 shrink-0" />
+            <div>
+              <p className="text-sm font-bold text-red-200">Shop is Currently Offline</p>
+              <p className="text-xs text-red-300/85 mt-0.5">
+                {config.offlineMessage ||
+                  'The seller is currently away. You can still place an order or message the seller in-app, and delivery will happen once back online.'}
+              </p>
+            </div>
+          </div>
+        )}
         <div className="mb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
             <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
@@ -1378,6 +1421,33 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
                   </div>
                 </div>
 
+                {/* Enlarged Center Screen Payment Button + In-App Message Seller */}
+                <div className="pt-2 space-y-2">
+                  {completedOrder.status === 'Pending' && (
+                    <button
+                      type="button"
+                      onClick={() => setPaymentModalOpen(true)}
+                      className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-xs font-bold text-[#111216] bg-[#F5B731] hover:bg-[#ffc64d] rounded-md transition-colors cursor-pointer shadow-sm"
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" />
+                      <span>Open Payment Number &amp; Name (Center Screen)</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenMessageSeller?.({
+                        username: completedOrder.robloxUsername,
+                        orderId: completedOrder.id,
+                      })
+                    }
+                    className="w-full inline-flex items-center justify-center gap-2 py-2 px-4 text-xs font-semibold text-[#F5B731] bg-[#232527] hover:bg-[#2C2E33] border border-[#393B3D] hover:border-[#F5B731] rounded-md transition-colors cursor-pointer"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    <span>Message Seller</span>
+                  </button>
+                </div>
+
                 {/* Direct Payment Proof / Receipt Uploader (shown while Pending) */}
                 {completedOrder.status === 'Pending' && (
                   <form onSubmit={handleSendReceipt} className="pt-4 border-t border-[#393B3D] space-y-3">
@@ -1530,6 +1600,313 @@ export const OrderCalculator: React.FC<OrderCalculatorProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Centered Enlarged Payment & Verification Modal (Middle of Screen) */}
+      {paymentModalOpen && completedOrder && (() => {
+        const payParts = getOrderPaymentParts(completedOrder);
+        const orderPhp = calculatePricePhp(completedOrder.desiredRobux, config.ratePer1k);
+        const orderUsd = calculateUsdFromPhp(orderPhp, config.phpPerUsd);
+
+        return (
+          <div
+            className="fixed inset-0 z-40 flex items-center justify-center bg-black/85 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Send Payment & Verify Order"
+          >
+            <div className="w-full max-w-lg bg-[#191B1F] border-2 border-[#F5B731]/70 rounded-2xl shadow-2xl overflow-hidden my-auto">
+              {/* Modal Top Bar */}
+              <div className="px-5 py-4 border-b border-[#393B3D] bg-[#14161A] flex items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-[#F5B731] text-[#111216]">
+                      Step 2 · Pay Now
+                    </span>
+                    <span className="text-xs font-mono text-zinc-400">
+                      {completedOrder.id}
+                    </span>
+                  </div>
+                  <h3 className="text-lg sm:text-xl font-bold text-white mt-1">
+                    {completedOrder.status === 'Delivered'
+                      ? 'Order Delivered!'
+                      : completedOrder.status === 'Cancelled'
+                        ? 'Order Cancelled'
+                        : `Send ${payParts.label} Payment`}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPaymentModalOpen(false)}
+                  aria-label="Minimize payment window"
+                  className="p-2 text-zinc-400 hover:text-white rounded-lg hover:bg-[#232527] transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 sm:p-6 space-y-5 max-h-[82vh] overflow-y-auto">
+                {/* Status / 15-Minute Timer Banner */}
+                {completedOrder.status === 'Delivered' ? (
+                  <div className="p-4 rounded-xl bg-[#0D261D] border border-[#00B06F] flex items-start gap-3">
+                    <CheckCircle2 className="w-6 h-6 text-[#00C47C] shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-base font-bold text-white">Order Delivered!</p>
+                      <p className="text-xs text-zinc-200 mt-0.5">
+                        Your {formatRobux(completedOrder.desiredRobux)} Robux was sent to @{completedOrder.robloxUsername}.
+                      </p>
+                    </div>
+                  </div>
+                ) : completedOrder.status === 'Cancelled' ? (
+                  <div className="p-4 rounded-xl bg-red-950/40 border border-red-800 flex items-start gap-3">
+                    <XCircle className="w-6 h-6 text-red-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-base font-bold text-red-200">Order Cancelled</p>
+                      <p className="text-xs text-red-300/80 mt-0.5">
+                        This order was cancelled or the 15-minute payment window elapsed.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className={`p-3 rounded-xl border flex items-center justify-between gap-3 ${
+                      timeRemainingSeconds !== null && timeRemainingSeconds <= 180
+                        ? 'bg-red-950/40 border-red-700 text-red-200'
+                        : 'bg-[#232527] border-[#393B3D] text-white'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Clock
+                        className={`w-5 h-5 shrink-0 ${
+                          timeRemainingSeconds !== null && timeRemainingSeconds <= 180
+                            ? 'text-red-400 animate-pulse'
+                            : 'text-[#F5B731]'
+                        }`}
+                      />
+                      <div>
+                        <p className="text-sm font-bold">
+                          {timeRemainingSeconds === 0
+                            ? 'Payment Window Expired'
+                            : timeRemainingSeconds !== null
+                              ? `Pay within ${Math.floor(timeRemainingSeconds / 60)}:${(timeRemainingSeconds % 60).toString().padStart(2, '0')}`
+                              : '15-minute payment window'}
+                        </p>
+                        <p className="text-[11px] text-zinc-400">
+                          Unpaid orders auto-cancel when timer hits 00:00.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 bg-[#111216] px-2.5 py-1.5 rounded-lg border border-[#393B3D]">
+                      {slipAvatarUrl && (
+                        <img
+                          src={slipAvatarUrl}
+                          alt={completedOrder.robloxUsername}
+                          className="w-6 h-6 rounded-full border border-[#00B06F] object-cover"
+                        />
+                      )}
+                      <div className="text-right">
+                        <p className="text-[11px] font-bold text-white leading-tight">
+                          @{completedOrder.robloxUsername}
+                        </p>
+                        <p className="text-[10px] font-mono text-[#F5B731] leading-tight">
+                          {formatRobux(completedOrder.desiredRobux)} R$
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* ENLARGED PAYMENT NUMBER & NAME CARD */}
+                <div className="p-5 sm:p-6 rounded-2xl bg-gradient-to-b from-[#232527] to-[#1A1C20] border-2 border-[#F5B731] text-center space-y-3 shadow-lg">
+                  <p className="text-xs font-bold uppercase tracking-widest text-zinc-400">
+                    Send {payParts.label} Payment To
+                  </p>
+
+                  {/* Enlarged Name */}
+                  <div>
+                    <p className="text-[11px] uppercase tracking-wider text-zinc-400">
+                      {completedOrder.paymentMethod === 'GCash' ? 'Account Name' : 'Network / Note'}
+                    </p>
+                    <p className="text-xl sm:text-2xl font-extrabold text-white mt-0.5 break-words">
+                      {payParts.accountName}
+                    </p>
+                  </div>
+
+                  {/* Enlarged Number / Wallet Address */}
+                  <div className="py-2 px-3 rounded-xl bg-[#111216] border border-[#393B3D]">
+                    <p className="text-[11px] uppercase tracking-wider text-zinc-400 mb-1">
+                      {completedOrder.paymentMethod === 'GCash' ? 'GCash Number' : 'BEP20 Wallet Address'}
+                    </p>
+                    <p
+                      className={`font-extrabold font-mono text-[#F5B731] select-all break-all leading-tight ${
+                        completedOrder.paymentMethod === 'GCash'
+                          ? 'text-3xl sm:text-4xl tracking-wider'
+                          : 'text-base sm:text-xl'
+                      }`}
+                    >
+                      {payParts.accountNumber}
+                    </p>
+                  </div>
+
+                  {/* Huge Copy Button + Amount Due */}
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-1">
+                    <div className="text-center sm:text-left">
+                      <p className="text-[11px] uppercase tracking-wider text-zinc-400">
+                        Exact Amount to Send
+                      </p>
+                      <p className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-white">
+                        ₱{orderPhp.toFixed(2)}{' '}
+                        <span className="text-xs font-normal text-zinc-400">
+                          (~${orderUsd.toFixed(2)} USD)
+                        </span>
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => handleCopyTarget(payParts.accountNumber)}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-bold text-[#111216] bg-[#F5B731] hover:bg-[#ffc64d] rounded-lg transition-colors cursor-pointer shrink-0 shadow"
+                    >
+                      {copiedTarget ? (
+                        <>
+                          <Check className="w-4 h-4" />
+                          <span>Copied!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-4 h-4" />
+                          <span>
+                            {completedOrder.paymentMethod === 'GCash' ? 'Copy Number' : 'Copy Address'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Direct Payment Proof Form inside Center Modal */}
+                {completedOrder.status === 'Pending' && (
+                  <form onSubmit={handleSendReceipt} className="space-y-3 pt-1">
+                    <div>
+                      <p className="text-sm font-bold text-white">
+                        Verify Payment (Upload Proof)
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        After sending payment above, paste your Reference No. / TxID or screenshot so we can deliver your Robux.
+                      </p>
+                    </div>
+
+                    <textarea
+                      rows={2}
+                      required
+                      maxLength={500}
+                      placeholder="Paste GCash Ref #, BEP20 TxID, or payment details..."
+                      value={proofMessage}
+                      onChange={(e) => setProofMessage(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 bg-[#232527] border border-[#393B3D] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#F5B731] resize-none"
+                    />
+
+                    <div className="flex items-center justify-between gap-3">
+                      <label
+                        htmlFor="center-receipt-file"
+                        className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-zinc-200 bg-[#232527] border border-[#393B3D] hover:border-zinc-400 rounded-lg cursor-pointer"
+                      >
+                        <ImagePlus className="w-4 h-4 text-[#F5B731]" />
+                        <span>{screenshotData ? 'Change Screenshot' : 'Attach Receipt Screenshot'}</span>
+                      </label>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleSelectScreenshot}
+                        className="hidden"
+                        id="center-receipt-file"
+                      />
+                      {screenshotData && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScreenshotData(null);
+                            if (fileInputRef.current) fileInputRef.current.value = '';
+                          }}
+                          className="inline-flex items-center gap-1 text-xs text-red-400 hover:text-red-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Remove</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {screenshotError && (
+                      <p role="alert" className="text-xs text-red-400">
+                        {screenshotError}
+                      </p>
+                    )}
+
+                    {screenshotData && (
+                      <div className="border border-[#393B3D] rounded-lg overflow-hidden bg-[#111216] p-1.5">
+                        <img
+                          src={screenshotData}
+                          alt="Payment receipt preview"
+                          className="max-h-36 w-full object-contain rounded"
+                        />
+                      </div>
+                    )}
+
+                    {receiptError && (
+                      <p role="alert" className="text-xs font-medium text-red-400">
+                        {receiptError}
+                      </p>
+                    )}
+                    {sentReceiptId && (
+                      <div className="p-3 rounded-lg bg-[#0D261D] border border-[#00B06F] text-xs font-medium text-[#00C47C]">
+                        ✅ Proof sent ({sentReceiptId})! Seller will verify and deliver your Robux shortly.
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={sendingReceipt}
+                      className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 text-sm font-bold text-white bg-[#00B06F] hover:bg-[#00C47C] rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span>
+                        {sendingReceipt
+                          ? 'Sending Proof...'
+                          : sentReceiptId
+                            ? 'Send Another Proof'
+                            : 'I Have Paid — Submit Proof'}
+                      </span>
+                    </button>
+                  </form>
+                )}
+
+                {/* Bottom Actions */}
+                <div className="pt-3 border-t border-[#393B3D] flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenMessageSeller?.({
+                        username: completedOrder.robloxUsername,
+                        orderId: completedOrder.id,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#F5B731] bg-[#232527] hover:bg-[#2C2E33] border border-[#393B3D] rounded-lg cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Message Seller</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentModalOpen(false)}
+                    className="px-3 py-2 text-xs font-medium text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    Minimize Window
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </section>
   );
 };

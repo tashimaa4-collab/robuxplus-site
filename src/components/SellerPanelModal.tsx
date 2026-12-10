@@ -1,19 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Check, Copy, Lock, LogOut, RefreshCw, Send, Trash2, X, ZoomIn } from 'lucide-react';
+import { Bell, Check, Copy, Lock, LogOut, MessageSquare, RefreshCw, Send, Trash2, X, ZoomIn } from 'lucide-react';
 import {
+  deleteSellerMessageThread,
   deleteSellerReceipt,
   fetchSellerAuthStatus,
+  fetchSellerMessages,
   fetchSellerNotifications,
   fetchSellerOrders,
   fetchSellerReceipts,
   loginSeller,
+  replySellerMessage,
   saveSellerNotifications,
   saveSellerStoreConfig,
   sendTestSellerNotification,
   setupSellerPasscode,
   updateSellerOrderStatus,
+  updateSellerStoreStatus,
 } from '../api';
-import { OrderStatus, PaymentReceipt, RobuxOrder, StoreConfig, formatRobux } from '../types';
+import { ChatMessage, OrderStatus, PaymentReceipt, RobuxOrder, StoreConfig, formatRobux } from '../types';
 
 interface SellerPanelModalProps {
   isOpen: boolean;
@@ -34,7 +38,7 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
   onStockUpdated,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<'stock' | 'orders' | 'receipts' | 'alerts'>('stock');
+  const [activeTab, setActiveTab] = useState<'stock' | 'orders' | 'receipts' | 'messages' | 'alerts'>('stock');
   const [authChecking, setAuthChecking] = useState(true);
   const [hasPasscode, setHasPasscode] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
@@ -55,6 +59,13 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // Buyer chat messages state
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replySendingThread, setReplySendingThread] = useState<string | null>(null);
 
   // Phone push notification state
   const [ntfyTopic, setNtfyTopic] = useState('');
@@ -148,12 +159,28 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
     }
   };
 
+  const loadMessages = async () => {
+    if (!sellerToken || !authenticated) return;
+    setMessagesLoading(true);
+    setMessagesError(null);
+    try {
+      const loaded = await fetchSellerMessages(sellerToken);
+      setMessages(loaded);
+    } catch (error) {
+      setMessagesError(handleUnauthorized(error));
+    } finally {
+      setMessagesLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (!isOpen || !authenticated || !sellerToken) return;
     if (activeTab === 'orders') {
       loadOrders();
     } else if (activeTab === 'receipts') {
       loadReceipts();
+    } else if (activeTab === 'messages') {
+      loadMessages();
     } else if (activeTab === 'alerts') {
       loadAlerts();
     }
@@ -293,12 +320,95 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
     }
   };
 
+  const [togglingStatus, setTogglingStatus] = useState(false);
+
+  const handleToggleShopStatus = async () => {
+    if (!sellerToken) return;
+    const nextStatus = !draft.isOnline;
+    setTogglingStatus(true);
+    setSaveError(null);
+    try {
+      const updated = await updateSellerStoreStatus(
+        sellerToken,
+        nextStatus,
+        draft.offlineMessage
+      );
+      setDraft(updated);
+      onConfigSaved(updated);
+      setSaveMessage(
+        nextStatus
+          ? '🟢 Shop is now Online! Buyers see active delivery.'
+          : '🔴 Shop is now Offline. Buyers see away/queue notice.'
+      );
+      setTimeout(() => setSaveMessage(null), 3500);
+    } catch (error) {
+      setSaveError(handleUnauthorized(error));
+    } finally {
+      setTogglingStatus(false);
+    }
+  };
+
   const adjustStock = (delta: number) => {
     setDraft((prev) => ({
       ...prev,
       availableStock: Math.max(0, prev.availableStock + delta),
     }));
   };
+
+  const handleReplyMessage = async (threadId: string) => {
+    if (!sellerToken) return;
+    const text = (replyDrafts[threadId] || '').trim();
+    if (!text) return;
+    setReplySendingThread(threadId);
+    setMessagesError(null);
+    try {
+      const saved = await replySellerMessage(sellerToken, threadId, text);
+      setMessages((prev) => [...prev, saved]);
+      setReplyDrafts((prev) => ({ ...prev, [threadId]: '' }));
+    } catch (error) {
+      setMessagesError(handleUnauthorized(error));
+    } finally {
+      setReplySendingThread(null);
+    }
+  };
+
+  const handleDeleteMessageThread = async (threadId: string) => {
+    if (!sellerToken) return;
+    setMessagesError(null);
+    try {
+      await deleteSellerMessageThread(sellerToken, threadId);
+      setMessages((prev) => prev.filter((m) => m.threadId !== threadId));
+    } catch (error) {
+      setMessagesError(handleUnauthorized(error));
+    }
+  };
+
+  const messageThreads = React.useMemo(() => {
+    const grouped = new Map<string, ChatMessage[]>();
+    for (const msg of messages) {
+      const list = grouped.get(msg.threadId) || [];
+      list.push(msg);
+      grouped.set(msg.threadId, list);
+    }
+    return Array.from(grouped.entries())
+      .map(([threadId, items]) => {
+        const sorted = [...items].sort(
+          (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+        );
+        const firstBuyer = sorted.find((m) => m.senderRole === 'buyer');
+        const latest = sorted[sorted.length - 1];
+        const latestOrderId =
+          [...sorted].reverse().find((m) => m.orderId && m.orderId.trim())?.orderId || '';
+        return {
+          threadId,
+          buyerName: firstBuyer?.senderName || sorted[0]?.senderName || 'Buyer',
+          orderId: latestOrderId,
+          messages: sorted,
+          latestAt: latest ? new Date(latest.createdAt).getTime() : 0,
+        };
+      })
+      .sort((a, b) => b.latestAt - a.latestAt);
+  }, [messages]);
 
   return (
     <div
@@ -441,11 +551,58 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
                   <span>Lock</span>
                 </button>
               </div>
-              <div className="grid grid-cols-4 gap-1 p-1 bg-[#111216] rounded-md border border-[#393B3D]">
+
+              {/* Quick Shop Status Bar */}
+              <div className="p-2.5 rounded-lg bg-[#111216] border border-[#393B3D] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className={`w-3 h-3 rounded-full shrink-0 ${
+                      draft.isOnline
+                        ? 'bg-[#00C47C] shadow-[0_0_8px_rgba(0,196,124,0.7)] animate-pulse'
+                        : 'bg-red-500'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-white">
+                        Shop: {draft.isOnline ? 'ONLINE' : 'OFFLINE'}
+                      </span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded font-semibold ${
+                          draft.isOnline
+                            ? 'bg-[#0D261D] text-[#00C47C] border border-[#00B06F]/40'
+                            : 'bg-red-950/60 text-red-300 border border-red-800/50'
+                        }`}
+                      >
+                        {draft.isOnline ? 'Active' : 'Away'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      {draft.isOnline
+                        ? 'Taking orders & fast delivery'
+                        : draft.offlineMessage || 'Offline / resting notice visible'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={togglingStatus}
+                  onClick={handleToggleShopStatus}
+                  className={`px-3 py-1.5 text-xs font-bold rounded transition-colors cursor-pointer shrink-0 disabled:opacity-50 ${
+                    draft.isOnline
+                      ? 'bg-[#232527] hover:bg-red-950/60 hover:text-red-300 hover:border-red-800 text-zinc-300 border border-[#393B3D]'
+                      : 'bg-[#00B06F] hover:bg-[#00C47C] text-white shadow-sm'
+                  }`}
+                >
+                  {togglingStatus ? 'Saving...' : draft.isOnline ? 'Go Offline' : 'Go Online'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-5 gap-1 p-1 bg-[#111216] rounded-md border border-[#393B3D]">
                 <button
                   type="button"
                   onClick={() => setActiveTab('stock')}
-                  className={`py-2 px-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`py-2 px-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
                     activeTab === 'stock'
                       ? 'bg-[#232527] text-white'
                       : 'text-zinc-400 hover:text-white'
@@ -456,7 +613,7 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveTab('orders')}
-                  className={`py-2 px-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`py-2 px-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
                     activeTab === 'orders'
                       ? 'bg-[#232527] text-white'
                       : 'text-zinc-400 hover:text-white'
@@ -467,7 +624,7 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveTab('receipts')}
-                  className={`py-2 px-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`py-2 px-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
                     activeTab === 'receipts'
                       ? 'bg-[#232527] text-white'
                       : 'text-zinc-400 hover:text-white'
@@ -477,8 +634,19 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveTab('messages')}
+                  className={`py-2 px-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    activeTab === 'messages'
+                      ? 'bg-[#232527] text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  Messages
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab('alerts')}
-                  className={`py-2 px-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`py-2 px-1 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
                     activeTab === 'alerts'
                       ? 'bg-[#232527] text-white'
                       : 'text-zinc-400 hover:text-white'
@@ -491,6 +659,71 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
 
             {activeTab === 'stock' && (
               <form onSubmit={handleSaveSettings} className="p-6 space-y-5 flex-1">
+                {/* Shop Availability (Online / Offline) */}
+                <div className="p-4 rounded-lg bg-[#111216] border border-[#393B3D] space-y-3">
+                  <div>
+                    <label className="block text-sm font-semibold text-white mb-0.5">
+                      Shop Availability (Online / Offline)
+                    </label>
+                    <p className="text-xs text-zinc-400">
+                      Toggle whether buyers see your shop as active (delivering fast) or away/resting.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDraft((prev) => ({ ...prev, isOnline: true }))}
+                      className={`p-2.5 rounded-md border text-center transition-colors cursor-pointer ${
+                        draft.isOnline
+                          ? 'bg-[#0D261D] border-[#00B06F] text-white font-bold'
+                          : 'bg-[#232527] border-[#393B3D] text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-full bg-[#00C47C] shrink-0" />
+                        <span className="text-xs">🟢 Online & Active</span>
+                      </div>
+                      <p className="text-[10px] text-zinc-400 mt-0.5">Ready to deliver Robux</p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setDraft((prev) => ({ ...prev, isOnline: false }))}
+                      className={`p-2.5 rounded-md border text-center transition-colors cursor-pointer ${
+                        !draft.isOnline
+                          ? 'bg-red-950/40 border-red-700 text-red-200 font-bold'
+                          : 'bg-[#232527] border-[#393B3D] text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-full bg-red-400 shrink-0" />
+                        <span className="text-xs">🔴 Offline / Away</span>
+                      </div>
+                      <p className="text-[10px] text-zinc-400 mt-0.5">Orders queued / resting</p>
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Custom Offline Notice (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={200}
+                      placeholder="e.g. Sleeping right now! Orders will be delivered at 8:00 AM."
+                      value={draft.offlineMessage || ''}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, offlineMessage: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 text-xs text-white placeholder:text-zinc-500 bg-[#232527] border border-[#393B3D] rounded-md focus:outline-none focus:ring-2 focus:ring-[#F5B731]"
+                    />
+                    <p className="text-[10px] text-zinc-400 mt-0.5">
+                      Shown to buyers when shop is offline.
+                    </p>
+                  </div>
+                </div>
+
                 <div className="pb-5 border-b border-[#393B3D]">
                   <label
                     htmlFor="stock-left-input"
@@ -878,6 +1111,147 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'messages' && (
+              <div className="p-6 space-y-4 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <MessageSquare className="w-4 h-4 text-[#00C47C]" />
+                    <p className="text-xs font-medium text-zinc-400">
+                      Buyer live messages ({messageThreads.length} {messageThreads.length === 1 ? 'chat' : 'chats'})
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadMessages}
+                    disabled={messagesLoading}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-zinc-300 border border-[#393B3D] bg-[#232527] hover:border-zinc-400 rounded cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${messagesLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {messagesError && (
+                  <p role="alert" className="text-xs font-medium text-red-400">
+                    {messagesError}
+                  </p>
+                )}
+
+                {messagesLoading ? (
+                  <p className="text-sm text-zinc-400">Loading messages...</p>
+                ) : messageThreads.length === 0 ? (
+                  <div className="py-12 text-center border border-dashed border-[#393B3D] rounded-lg">
+                    <p className="text-sm font-medium text-zinc-300">No buyer messages yet</p>
+                    <p className="text-xs text-zinc-500 mt-1">
+                      When buyers use &quot;Message Seller&quot; on the site, chats appear here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {messageThreads.map((thread) => (
+                      <div
+                        key={thread.threadId}
+                        className="p-4 rounded-lg border border-[#393B3D] bg-[#232527] space-y-3"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-semibold text-white">
+                              {thread.buyerName}
+                              {thread.orderId && (
+                                <span className="ml-2 text-xs font-mono text-[#F5B731]">
+                                  ({thread.orderId})
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[11px] text-zinc-400 mt-0.5">
+                              Last message:{' '}
+                              {thread.latestAt
+                                ? new Date(thread.latestAt).toLocaleString()
+                                : 'Just now'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMessageThread(thread.threadId)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-red-400 border border-red-900/50 hover:bg-red-950/40 rounded cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+
+                        <div className="max-h-56 overflow-y-auto space-y-2 p-2.5 rounded-md bg-[#111216] border border-[#393B3D]">
+                          {thread.messages.map((msg) => {
+                            const isSeller = msg.senderRole === 'seller';
+                            return (
+                              <div
+                                key={msg.id}
+                                className={`flex flex-col ${isSeller ? 'items-end' : 'items-start'}`}
+                              >
+                                <div
+                                  className={`max-w-[85%] rounded-lg px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap break-words ${
+                                    isSeller
+                                      ? 'bg-[#00B06F] text-white'
+                                      : 'bg-[#232527] border border-[#393B3D] text-zinc-100'
+                                  }`}
+                                >
+                                  {msg.message}
+                                </div>
+                                <span className="text-[10px] text-zinc-500 mt-0.5 px-1">
+                                  {isSeller ? 'You (Seller)' : msg.senderName} ·{' '}
+                                  {msg.createdAt
+                                    ? new Date(msg.createdAt).toLocaleTimeString([], {
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })
+                                    : ''}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleReplyMessage(thread.threadId);
+                          }}
+                          className="flex gap-2"
+                        >
+                          <input
+                            type="text"
+                            maxLength={500}
+                            placeholder={`Reply to ${thread.buyerName}...`}
+                            value={replyDrafts[thread.threadId] || ''}
+                            onChange={(e) =>
+                              setReplyDrafts((prev) => ({
+                                ...prev,
+                                [thread.threadId]: e.target.value,
+                              }))
+                            }
+                            className="flex-1 px-3 py-2 text-xs text-white placeholder:text-zinc-500 bg-[#111216] border border-[#393B3D] rounded-md focus:outline-none focus:ring-2 focus:ring-[#00B06F]"
+                          />
+                          <button
+                            type="submit"
+                            disabled={
+                              replySendingThread === thread.threadId ||
+                              !(replyDrafts[thread.threadId] || '').trim()
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-[#00B06F] hover:bg-[#00C47C] rounded-md cursor-pointer disabled:opacity-50 shrink-0"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>
+                              {replySendingThread === thread.threadId ? 'Sending...' : 'Reply'}
+                            </span>
+                          </button>
+                        </form>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

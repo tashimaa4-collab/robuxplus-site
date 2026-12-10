@@ -10,6 +10,7 @@ import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { OrderCalculator } from './components/OrderCalculator';
 import { HowItWorks } from './components/HowItWorks';
+import { MessageSellerModal } from './components/MessageSellerModal';
 import { SellerPanelModal } from './components/SellerPanelModal';
 import { DEFAULT_STORE_CONFIG, StoreConfig } from './types';
 
@@ -19,6 +20,8 @@ function Storefront() {
   const [sellerToken, setSellerToken] = useState<string | null>(null);
   const [selectedAmount, setSelectedAmount] = useState<number>(1700);
   const [sellerModalOpen, setSellerModalOpen] = useState<boolean>(false);
+  const [messageModalOpen, setMessageModalOpen] = useState<boolean>(false);
+  const [messagePrefill, setMessagePrefill] = useState<{ username?: string; orderId?: string }>({});
   const initialAmountSynced = useRef<boolean>(false);
 
   const loadStore = useCallback(async () => {
@@ -64,11 +67,20 @@ function Storefront() {
     }
   };
 
+  const openMessageSeller = (prefill?: { username?: string; orderId?: string }) => {
+    if (prefill) {
+      setMessagePrefill(prefill);
+    }
+    setMessageModalOpen(true);
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#111216] text-zinc-100">
       <Header
         storeName={config.storeName}
+        isOnline={config.isOnline}
         onOpenSellerPanel={() => setSellerModalOpen(true)}
+        onOpenMessageSeller={() => openMessageSeller()}
         onNavigateOrder={scrollToOrder}
       />
 
@@ -87,6 +99,7 @@ function Storefront() {
           onStockUpdated={(nextStock) =>
             setConfig((prev) => ({ ...prev, availableStock: nextStock }))
           }
+          onOpenMessageSeller={(prefill) => openMessageSeller(prefill)}
         />
 
         <HowItWorks />
@@ -97,15 +110,33 @@ function Storefront() {
           <p>
             {config.storeName} <span aria-hidden="true">·</span> Independent Robux storefront, not affiliated with Roblox Corporation.
           </p>
-          <button
-            type="button"
-            onClick={() => setSellerModalOpen(true)}
-            className="hover:text-white transition-colors cursor-pointer"
-          >
-            Seller Settings
-          </button>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => openMessageSeller()}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Message Seller
+            </button>
+            <button
+              type="button"
+              onClick={() => setSellerModalOpen(true)}
+              className="hover:text-white transition-colors cursor-pointer"
+            >
+              Seller Settings
+            </button>
+          </div>
         </div>
       </footer>
+
+      <MessageSellerModal
+        isOpen={messageModalOpen}
+        storeName={config.storeName}
+        isOnline={config.isOnline}
+        prefillUsername={messagePrefill.username}
+        prefillOrderId={messagePrefill.orderId}
+        onClose={() => setMessageModalOpen(false)}
+      />
 
       <SellerPanelModal
         isOpen={sellerModalOpen}
