@@ -59,6 +59,7 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [togglingStatus, setTogglingStatus] = useState(false);
 
   // Buyer chat messages state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -185,6 +186,33 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
       loadAlerts();
     }
   }, [isOpen, authenticated, sellerToken, activeTab]);
+
+  const messageThreads = React.useMemo(() => {
+    const grouped = new Map<string, ChatMessage[]>();
+    for (const msg of messages) {
+      const list = grouped.get(msg.threadId) || [];
+      list.push(msg);
+      grouped.set(msg.threadId, list);
+    }
+    return Array.from(grouped.entries())
+      .map(([threadId, items]) => {
+        const sorted = [...items].sort(
+          (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+        );
+        const firstBuyer = sorted.find((m) => m.senderRole === 'buyer');
+        const latest = sorted[sorted.length - 1];
+        const latestOrderId =
+          [...sorted].reverse().find((m) => m.orderId && m.orderId.trim())?.orderId || '';
+        return {
+          threadId,
+          buyerName: firstBuyer?.senderName || sorted[0]?.senderName || 'Buyer',
+          orderId: latestOrderId,
+          messages: sorted,
+          latestAt: latest ? new Date(latest.createdAt).getTime() : 0,
+        };
+      })
+      .sort((a, b) => b.latestAt - a.latestAt);
+  }, [messages]);
 
   if (!isOpen) return null;
 
@@ -320,8 +348,6 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
     }
   };
 
-  const [togglingStatus, setTogglingStatus] = useState(false);
-
   const handleToggleShopStatus = async () => {
     if (!sellerToken) return;
     const nextStatus = !draft.isOnline;
@@ -382,33 +408,6 @@ export const SellerPanelModal: React.FC<SellerPanelModalProps> = ({
       setMessagesError(handleUnauthorized(error));
     }
   };
-
-  const messageThreads = React.useMemo(() => {
-    const grouped = new Map<string, ChatMessage[]>();
-    for (const msg of messages) {
-      const list = grouped.get(msg.threadId) || [];
-      list.push(msg);
-      grouped.set(msg.threadId, list);
-    }
-    return Array.from(grouped.entries())
-      .map(([threadId, items]) => {
-        const sorted = [...items].sort(
-          (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-        );
-        const firstBuyer = sorted.find((m) => m.senderRole === 'buyer');
-        const latest = sorted[sorted.length - 1];
-        const latestOrderId =
-          [...sorted].reverse().find((m) => m.orderId && m.orderId.trim())?.orderId || '';
-        return {
-          threadId,
-          buyerName: firstBuyer?.senderName || sorted[0]?.senderName || 'Buyer',
-          orderId: latestOrderId,
-          messages: sorted,
-          latestAt: latest ? new Date(latest.createdAt).getTime() : 0,
-        };
-      })
-      .sort((a, b) => b.latestAt - a.latestAt);
-  }, [messages]);
 
   return (
     <div
